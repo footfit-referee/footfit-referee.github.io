@@ -522,13 +522,14 @@ const Cloud = SB && (() => {
   // The two apps can share one address, so each keeps its own sign-in.
   const KEY = IS_REF ? 'ffAuthRef' : 'ffAuth', C = { user: null, role: '', staffName: '', me: null, counts: {}, fans: [] };
   let auth = null, refreshing = null;
-  try { auth = JSON.parse(localStorage[KEY] || 'null'); } catch {}
+  const stored = () => { try { return JSON.parse(localStorage[KEY] || 'null'); } catch { return null; } };
+  auth = stored();
   const setAuth = a => {
-    auth = a && { access_token: a.access_token, refresh_token: a.refresh_token, until: Date.now() + (a.expires_in || 3600) * 1000, user: a.user || auth?.user };
+    auth = a && { access_token: a.access_token, refresh_token: a.refresh_token, until: Date.now() + (a.expires_in || 3600) * 1000, user: a.user || auth?.user, role: auth?.role, name: auth?.name };
     C.user = auth?.user || null;
     try { auth ? localStorage[KEY] = JSON.stringify(auth) : localStorage.removeItem(KEY); } catch {}
   };
-  C.user = auth?.user || null;
+  C.user = auth?.user || null; C.role = auth?.role || ''; C.staffName = auth?.name || '';   // known before the first answer, also with no connection
   const forget = () => { setAuth(null); C.role = C.staffName = ''; C.me = null; };
 
   async function send(path, { method = 'GET', body, headers = {}, token } = {}) {
@@ -546,8 +547,11 @@ const Cloud = SB && (() => {
   async function token() {
     if (!auth) return '';
     if (auth.until - Date.now() > 60000) return auth.access_token;
+    // Another open copy of the app may have renewed the sign-in already: its newer one is used, never a sign-out.
+    const other = stored();
+    if (other && other.refresh_token !== auth.refresh_token && other.user?.id === auth.user?.id) { auth = other; if (auth.until - Date.now() > 60000) return auth.access_token; }
     refreshing = refreshing || send('/auth/v1/token?grant_type=refresh_token', { method: 'POST', body: { refresh_token: auth.refresh_token } })
-      .then(setAuth, e => { if (e.status >= 400 && e.status < 500 && e.status !== 429) forget(); throw e.code === 'unavailable' ? e : { ...e, code: 'signed_out' }; })
+      .then(setAuth, e => { const now = stored(); if (now && auth && now.refresh_token !== auth.refresh_token && now.user?.id === auth.user?.id) { auth = now; return; } if (e.status >= 400 && e.status < 500 && e.status !== 429) forget(); throw e.code === 'unavailable' ? e : { ...e, code: 'signed_out' }; })
       .finally(() => { refreshing = null; });
     await refreshing;
     return auth.access_token;
@@ -572,6 +576,7 @@ const Cloud = SB && (() => {
   const loadRole = async () => {
     const r = auth ? (await api('/rest/v1/staff?select=role,name'))[0] : null;
     C.role = r?.role || ''; C.staffName = r?.name || '';
+    if (auth) { auth.role = C.role; auth.name = C.staffName; try { localStorage[KEY] = JSON.stringify(auth); } catch {} }
   };
   C.staffIn = async (u, p) => {
     setAuth(await send('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: u.includes('@') ? u : `${u.toLowerCase()}@${SB.staff}`, password: p } }));
@@ -1463,7 +1468,7 @@ async function regApprove(r) {
     const was = had.find(x => x.r === p.id);
     players.push({ id: was ? was.id : free.shift(), r: p.id, n: String(p.n), name: p.name, photo: await up(pics.photos[p.id]), ...(p.gk ? { gk: true } : {}), ...(p.cap ? { cap: true } : {}) });
   }
-  const doc = { name: me.name, short: old?.short || '', players, reg: r.id };
+  const doc = { name: me.name, short: old?.short || '', players, reg: r.id, rev: me.rev };
   if (pics.logo) doc.logo = await up(pics.logo);
   await Cloud.write('teams', id, doc);
   [old?.logo, ...had.map(p => p.photo)].filter(Boolean).forEach(x => Cloud.unload(x).catch(() => {}));   // the pictures it replaces
@@ -1474,6 +1479,10 @@ const REG = {
   regopen: b => { regErr = ''; regOpen(b.id || null); },
   regtoggle: () => { const open = !regSet().open; saveSet(s => { s.reg = { ...(s.reg || {}), open }; }); },
   regcopy: async b => { try { await navigator.clipboard.writeText(b.v); regErr = 'Link copied.'; } catch { regErr = b.v; } render(); },
+  reglist: () => {
+    const rows = [['Team', 'Branch', 'Player', 'Mobile', 'Number', 'Size', 'Captain'], ...regs.filter(r => r.status !== 'rejected').flatMap(r => r.players.map(p => [r.name, r.branch, p.name, p.phone || '', p.n, p.size || '', p.cap ? 'Yes' : '']))];
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + rows.map(r => r.map(c => /^01\d{9}$/.test(c) ? `="${c}"` : /^[=+@-]/.test(c) ? "'" + c : c).map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n')], { type: 'text/csv' })); a.download = 'footfit-players.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  },
   regnew: () => { if (arm('regnew')) regDo('new', async () => { regLinks = await Cloud.reg('links', { p_new: true }); }); },
   regun: b => { if (arm('regun' + b.id)) regDo('un', () => Cloud.reg('uninvite', { p_id: b.id })); },
   regok: b => regDo('ok', () => regApprove(regs.find(r => r.id === b.id))),
@@ -1481,23 +1490,25 @@ const REG = {
   regdel: b => { if (arm('regdel')) regDo('del', async () => { await Cloud.reg('remove', { p_team: b.id }); regId = null; }); },
   regkick: b => { if (arm('regkick' + b.p)) regDo('kick', () => Cloud.reg('remove', { p_team: b.id, p_player: b.p })); },
 };
-const regState = r => r.status === 'rejected' ? 'Not accepted' : r.status === 'approved' ? regDoc(r) ? 'In the app' : 'Approved, not in the app yet' : regDoc(r) ? 'Open for changes' : 'Waiting for you';
+// The app keeps the version it was given; a later change by the team shows here until the organiser puts it in the app.
+const regNew = r => r.status === 'approved' && !!regDoc(r) && Store.data.teams[regDoc(r)].rev !== r.rev;
+const regState = r => r.status === 'rejected' ? 'Not accepted' : r.status === 'approved' ? regNew(r) ? 'Changed, waiting for you' : regDoc(r) ? 'In the app' : 'Approved, not in the app yet' : 'Waiting for you';
 function pReg() {
   const say = regErr ? `<p class="lock" role="status" style="overflow-wrap:anywhere">${esc(regErr)}</p>` : '';
   if (!regs) return say || '<div class="empty">Loading…</div>';
   const r = regId && regs.find(x => x.id === regId), dis = regBusy ? 'disabled' : '';
   if (r) return `<div class="row"><button class="btn o" data-act="regopen" data-id="">All teams</button><span class="sp"></span><span class="chip">${regState(r)}</span></div>${say}
     <section class="panel"><div class="row">${regPics?.logo ? `<img src="${esc(regPics.logo)}" alt="" style="width:70px;height:70px;object-fit:contain">` : ''}<div class="sp"><h2><bdi>${esc(r.name)}</bdi></h2><p class="mute sm"><bdi>${esc(r.branch)}</bdi> branch · Captain: <bdi>${esc(r.captain)}</bdi> · <span class="num">${esc(r.phone)}</span></p></div></div>
-      <div class="pads"><a class="btn o" style="text-decoration:none;color:inherit" target="_blank" rel="noopener" href="https://wa.me/2${esc(r.phone)}">WhatsApp captain</a><button class="btn o" data-act="regcopy" data-v="${esc(regUrl() + '#t=' + r.code)}">Copy team link</button></div></section>
-    <h2>Players (${r.players.length} of ${T.S.maxPlayers})</h2>${r.players.length ? `<div class="rgs">${r.players.map(p => `<div class="rg">${regPics?.photos[p.id] ? `<img src="${esc(regPics.photos[p.id])}" alt="Photo of ${esc(p.name)}">` : '<span class="noimg"></span>'}<div class="sp"><b><span class="num" style="color:var(--sun)">${p.n}</span> <bdi>${esc(p.name)}</bdi></b><div class="mute sm">${[p.cap && 'Captain', p.gk && 'Goalkeeper', p.guardian && 'Under 18, parent: ' + esc(p.guardian)].filter(Boolean).join(' · ')}</div>${r.status === 'new' ? `<button class="btn o" data-act="regkick" data-id="${r.id}" data-p="${p.id}" ${dis}>${armed === 'regkick' + p.id ? 'Press again to remove' : 'Remove'}</button>` : ''}</div></div>`).join('')}</div>` : '<div class="empty">No players yet.</div>'}
+      <div class="pads"><a class="btn o" style="text-decoration:none;color:inherit" target="_blank" rel="noopener" href="https://wa.me/2${esc(r.phone)}">WhatsApp captain</a><button class="btn o" data-act="regcopy" data-v="${esc(regUrl() + (r.token ? '#c=' + r.token : '#t=' + r.code))}">Copy team link</button></div></section>
+    <h2>Players (${r.players.length} of ${T.S.maxPlayers})</h2>${r.players.length ? `<div class="rgs">${r.players.map(p => `<div class="rg">${regPics?.photos[p.id] ? `<img src="${esc(regPics.photos[p.id])}" alt="Photo of ${esc(p.name)}">` : '<span class="noimg"></span>'}<div class="sp"><b><span class="num" style="color:var(--sun)">${p.n}</span> <bdi>${esc(p.name)}</bdi></b><div class="mute sm">${[p.cap && 'Captain', p.gk && 'Goalkeeper', 'Size ' + (p.size || 'not given'), p.phone && `<span class="num">${esc(p.phone)}</span>`].filter(Boolean).join(' · ')}</div>${r.status !== 'rejected' ? `<button class="btn o" data-act="regkick" data-id="${r.id}" data-p="${p.id}" ${dis}>${armed === 'regkick' + p.id ? 'Press again to remove' : 'Remove'}</button>` : ''}</div></div>`).join('')}</div>` : '<div class="empty">No players yet.</div>'}
     ${r.status === 'rejected' ? `<button class="btn w" data-act="regstate" data-id="${r.id}" data-v="new" ${dis}>Bring the team back</button><button class="btn r w" data-act="regdel" data-id="${r.id}" ${dis}>${armed === 'regdel' ? 'Press again: this deletes its names and photos for good' : 'Delete the team'}</button>`
-      : `${r.status === 'new' || !regDoc(r) ? `<button class="btn y w tall" data-act="regok" data-id="${r.id}" ${dis || (r.players.length ? '' : 'disabled')}>${regBusy === 'ok' ? 'Working…' : r.status === 'approved' ? 'Put it in the app' : 'Approve the team'}</button>` : ''}
-      ${r.status === 'approved' ? `<button class="btn o w" data-act="regstate" data-id="${r.id}" data-v="new" ${dis}>Open for changes</button>` : ''}${r.status === 'new' && !regDoc(r) ? `<button class="btn o w" data-act="regstate" data-id="${r.id}" data-v="rejected" ${dis}>${armed === 'regno' ? 'Press again to refuse the team' : 'Do not accept'}</button>` : ''}`}`;
+      : `${regNew(r) ? '<p class="mute sm">The team changed something after your approval. The app still shows the earlier version.</p>' : ''}${r.status === 'new' || !regDoc(r) || regNew(r) ? `<button class="btn y w tall" data-act="regok" data-id="${r.id}" ${dis || (r.players.length ? '' : 'disabled')}>${regBusy === 'ok' ? 'Working…' : regNew(r) ? 'Update the team in the app' : r.status === 'approved' ? 'Put it in the app' : 'Approve the team'}</button>` : ''}
+      ${r.status === 'new' && !regDoc(r) ? `<button class="btn o w" data-act="regstate" data-id="${r.id}" data-v="rejected" ${dis}>${armed === 'regno' ? 'Press again to refuse the team' : 'Do not accept'}</button>` : ''}`}`;
   const live = regs.filter(x => x.status !== 'rejected'), out = regs.filter(x => x.status === 'rejected'), open = !!regSet().open;
   const card = (x, i) => `<button class="row pr rgt" data-act="regopen" data-id="${x.id}"><span class="pos">${i + 1}</span><div class="sp"><b><bdi>${esc(x.name)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · ${x.players.length} of ${T.S.maxPlayers} players${i >= 24 ? ' · Waiting list' : ''}</div></div><span class="mute sm">${regState(x)}</span></button>`;
-  return `${say}<section class="panel"><div class="row"><h2 class="sp">Registration is ${open ? 'open' : 'closed'}</h2><button class="btn ${open ? 'o' : 'y'}" data-act="regtoggle">${open ? 'Close it' : 'Open it'}</button></div><label class="f" for="regend">Last day (optional)<input id="regend" type="date" data-regend value="${esc(regSet().until || '')}"></label></section>
-    <section class="panel"><h2>Link for branch admins</h2><p class="mute sm">Send it to the branch admins only. With it they make a link for each captain. If it reaches someone else, make a new one: the old one stops at once, and links already sent to captains keep working.</p><button class="btn y w" data-act="regcopy" data-v="${esc(regUrl() + '#a=' + regLinks?.admin)}" ${regLinks ? '' : 'disabled'}>Copy the admins’ link</button><button class="btn o w" data-act="regnew" ${dis}>${armed === 'regnew' ? 'Press again: the old link stops working' : 'Make a new link'}</button></section>
-    <h2>Teams (${live.length} of 24)</h2>${live.length ? `<div class="rank">${live.map(card).join('')}</div>` : '<div class="empty">No team has registered yet.</div>'}${regLinks?.waiting.length ? `<h2>Captains who have not made a team yet (${regLinks.waiting.length})</h2><div class="rank">${regLinks.waiting.map(x => `<div class="row pr"><div class="sp"><b><bdi>${esc(x.captain)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · <span class="num">${esc(x.phone)}</span></div></div><button class="btn o" data-act="regun" data-id="${x.id}" ${dis}>${armed === 'regun' + x.id ? 'Press again' : 'Cancel link'}</button></div>`).join('')}</div>` : ''}${out.length ? `<h2>Not accepted</h2><div class="rank">${out.map(card).join('')}</div>` : ''}`;
+  return `${say}<section class="panel"><div class="row"><h2 class="sp">Registration is ${open ? 'open' : 'closed'}</h2><button class="btn ${open ? 'o' : 'y'}" data-act="regtoggle">${open ? 'Close it' : 'Open it'}</button></div><label class="f" for="regend">Last day (optional)<input id="regend" type="date" data-regend value="${esc(regSet().until || '')}"></label><p class="mute sm">Closing stops new links only. A link already sent works for its team until the first match night begins.</p></section>
+    <section class="panel"><h2>Link for branch admins</h2><p class="mute sm">Send it to the branch admins only. With it they make a link for each team. If it reaches someone else, make a new one: the old one stops at once, and links already sent to captains keep working.</p><button class="btn y w" data-act="regcopy" data-v="${esc(regUrl() + '#a=' + regLinks?.admin)}" ${regLinks ? '' : 'disabled'}>Copy the admins’ link</button><button class="btn o w" data-act="regnew" ${dis}>${armed === 'regnew' ? 'Press again: the old link stops working' : 'Make a new link'}</button></section>
+    <h2>Teams (${live.length} of 24)</h2>${live.some(x => x.players.length) ? `<section class="panel"><h3>Shirt sizes</h3><p>${['S', 'M', 'L', 'XL', '2XL', '3XL'].map(z => `${z} <b class="num">${live.reduce((n, x) => n + x.players.filter(p => p.size === z).length, 0)}</b>`).join(' · ')}</p><button class="btn o w" data-act="reglist">Download all players (Excel)</button></section>` : ''}${live.length ? `<div class="rank">${live.map(card).join('')}</div>` : '<div class="empty">No team has registered yet.</div>'}${regLinks?.waiting.length ? `<h2>Captains who have not made a team yet (${regLinks.waiting.length})</h2><div class="rank">${regLinks.waiting.map(x => `<div class="row pr"><div class="sp"><b><bdi>${esc(x.captain)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · <span class="num">${esc(x.phone)}</span></div></div><button class="btn o" data-act="regun" data-id="${x.id}" ${dis}>${armed === 'regun' + x.id ? 'Press again' : 'Cancel link'}</button></div>`).join('')}</div>` : ''}${out.length ? `<h2>Not accepted</h2><div class="rank">${out.map(card).join('')}</div>` : ''}`;
 }
 
 const $ = s => document.querySelector(s);
@@ -1726,8 +1737,8 @@ const refDoc = () => clone(Store.data.matches[refId] || { st: 'live', clk: { run
 const saveRef = d => { d.dev = Store.DEV; d.ref = refUser; Store.save('matches/' + refId, d); };
 const stopClock = d => { if (d.clk.run) d.clk = { run: false, at: 0, acc: d.clk.acc + Date.now() - d.clk.at }; };
 const saveNote = () => Object.keys(Store.pending).length ? '<span class="chip red">Saving…</span>' : '<span class="mute sm">Saved ✓</span>';
-let refUser = (() => { try { return sessionStorage.ffRef || ''; } catch { return ''; } })();
-const setRef = u => { refUser = u; refId = null; try { sessionStorage.ffRef = u; } catch {} };
+let refUser = (() => { try { return localStorage.ffRef || ''; } catch { return ''; } })();
+const setRef = u => { refUser = u; refId = null; try { localStorage.ffRef = u; } catch {} };
 /* Trial sign-in only: it opens the screens but protects nothing, because the check runs on the phone.
    The real version must check the username and password on the server, which must also refuse scores without a valid session. */
 const signIn = async (u, p) => SB ? Cloud.staffIn(u, p) : TRIAL_USERS[u.toLowerCase()] === p;
