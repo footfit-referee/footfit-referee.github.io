@@ -340,6 +340,8 @@ html[lang=ar] .ar :is(h2,.btn,input,p,label){font-family:var(--body)}
 
 /* registration, the organiser's side */
 .rgs{display:grid;gap:10px} .rg{display:flex;gap:14px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px} .rg img,.rg .noimg{width:96px;height:96px;border-radius:12px;object-fit:cover;flex:none;background:#1a1a1a} .rg .btn{min-height:44px;margin-top:8px} .rgt{width:100%;text-align:start}
+.rgl{display:inline-block;font-weight:700;font-size:14px;color:var(--sun);margin-top:4px} .rgl.ok{color:var(--green)}
+#regedit{position:fixed;inset:0;z-index:90;background:#000;display:flex;flex-direction:column} #regedit>.row{padding:calc(10px + env(safe-area-inset-top)) 16px 10px;border-bottom:1px solid var(--line)} #regedit iframe{flex:1;border:0;width:100%}
 
 </style>
 </head>
@@ -1406,8 +1408,8 @@ function pFans() {
 /* The dashboard, in the referee app only. Referees get it without the list of who signed up: the server never sends them that list (server/007-dashboard.sql). */
 let refTab = 'play', dash = null, dashErr = '', dashAt = 0, passMsg = '', allVoters = false;
 const isBoss = () => !!SB && Cloud.role === 'organiser', hasDash = () => !!SB && !!Cloud.role;
-const refTabs = () => hasDash() ? `<div class="seg">${[['play', 'Refereeing'], ['dash', 'Dashboard'], ...(isBoss() ? [['reg', 'Registration']] : [])].map(([k, n]) => `<button class="${refTab === k ? 'on' : ''}" data-act="reftab" data-id="${k}" aria-pressed="${refTab === k}">${n}</button>`).join('')}</div>` : '';
-const refTitle = () => refTab === 'dash' && hasDash() ? 'Dashboard' : refTab === 'reg' && isBoss() ? 'Registration' : 'Choose your match';
+const refTabs = () => hasDash() ? `<div class="seg">${[['play', 'Refereeing'], ['dash', 'Dashboard'], ['reg', 'Registration']].map(([k, n]) => `<button class="${refTab === k ? 'on' : ''}" data-act="reftab" data-id="${k}" aria-pressed="${refTab === k}">${n}</button>`).join('')}</div>` : '';
+const refTitle = () => refTab === 'dash' && hasDash() ? 'Dashboard' : refTab === 'reg' && hasDash() ? 'Registration' : 'Choose your match';
 async function loadDash() {
   dashAt = Date.now();
   try { dash = await Cloud.dash(); dashErr = ''; } catch (e) { dashErr = e.code === 'unavailable' ? 'No connection. These numbers may be old.' : 'The dashboard did not open. Sign in again.'; }
@@ -1432,7 +1434,8 @@ async function newPass() {
   catch (e) { say(e.code === 'unavailable' ? 'No connection. Try again.' : `Not changed: ${e.message}`); }
 }
 
-/* Registration, in the referee app and for the organiser only: open or close it, check each team, approve it into the app.
+/* Registration, in the staff app. All staff see every team, what is missing in it, and edit it; only the organiser opens or closes
+   registration, approves or refuses a team and puts it into the app.
    Teams and players write themselves in on the public page (src/register.html); the rules are in server/008-register.sql. */
 let regs = null, regErr = '', regAt = 0, regId = null, regPics = null, regBusy = '', regLinks = null;
 const regSet = () => T.S.reg || {}, regUrl = () => SB.reg || '';
@@ -1442,7 +1445,7 @@ async function loadReg() {
   try { [regs, regLinks] = await Promise.all([Cloud.reg('list'), Cloud.reg('links')]); } catch (e) { regErr = e.code === 'unavailable' ? 'No connection. This list may be old.' : 'The list did not open. Sign in again.'; }
   later();
 }
-setInterval(() => { if (refTab === 'reg' && !refId && isBoss() && refUser && !document.hidden && !regBusy && Date.now() - regAt > 15000) loadReg(); }, 1000);
+setInterval(() => { if (refTab === 'reg' && !refId && hasDash() && refUser && !document.hidden && !regBusy && Date.now() - regAt > 15000) loadReg(); }, 1000);
 async function regOpen(id) {
   regId = id; regPics = null; render(); scrollTo(0, 0);
   if (id) try { const p = await Cloud.reg('photos', { p_team: id }); if (regId === id) { regPics = p; later(); } } catch { regErr = 'The photos did not load. Go back and open the team again.'; later(); }
@@ -1475,7 +1478,24 @@ async function regApprove(r) {
   await Cloud.reg('set', { p_team: r.id, p_status: 'approved', p_team_id: id });
   await Store.refresh();
 }
+// Editing is the branch admins' own page (src/register.html), open on this one team over the app: the same form, photo tool and rules.
+function regEdit(token) {
+  const w = document.createElement('div'); w.id = 'regedit'; w.setAttribute('role', 'dialog'); w.setAttribute('aria-label', 'Edit the team');
+  w.innerHTML = `<div class="row"><h2 class="sp">Edit the team</h2><button class="btn y">Done</button></div><iframe title="Edit the team" allow="clipboard-write" src="${esc(regUrl() + '#a=' + regLinks.admin + '&' + token)}"></iframe>`;
+  w.querySelector('button').onclick = async () => { w.remove(); document.body.style.overflow = ''; await loadReg(); if (regId) regOpen(regId); };
+  document.body.style.overflow = 'hidden'; document.body.append(w); w.querySelector('button').focus();
+}
+// How the fans will see this team's photos: the app's own drawing, with the photos that wait here.
+function sheetRegApp() {
+  const r = regs?.find(x => x.id === regId);
+  if (!r || !regPics) return sheetTop('In the app');
+  const ps = r.players.map(p => ({ ...p, photo: regPics.photos[p.id] })), t = { id: 'reg', name: r.name, logo: regPics.logo || '', players: ps }, p = ps.find(x => x.cap) || ps[0];
+  return sheetTop(esc(r.name), crest(t, 64)) + `<p class="mute sm">This is how the fans will see the photos. Nothing here is published yet.</p><h3>Team page</h3><div class="squad">${ps.map(x => `<div class="pl">${plCard(x, t, false)}</div>`).join('')}</div>`
+    + (p ? `<h3>Man of the match</h3><div class="fact gold">${face(p, t, 64)}<div class="sp"><span class="sm">Man of the match</span><h3>${esc(p.name)}</h3><span class="mute sm">${esc(t.name)}</span></div>${ic('m', 34)}</div>
+      <h3>Top scorers</h3><section class="boot">${face(p, t, 92)}<div class="sp"><p style="font-weight:600">Top scorer</p><h2>${esc(p.name)}</h2><p class="mute">${esc(t.name)}</p></div><span class="g">5</span></section><div class="rank">${ps.slice(0, 3).map((x, i) => `<div class="row"><span class="pos ${i ? '' : 'q'}">${i + 1}</span>${face(x, t, 40)}<div class="sp"><b>${esc(x.name)}</b><div class="mute sm">${esc(t.name)}</div></div><span class="g">${5 - i}</span></div>`).join('')}</div>` : '');
+}
 const REG = {
+  regedit: b => regEdit(b.v), regapp: () => show({ t: 'regapp' }),
   regopen: b => { regErr = ''; regOpen(b.id || null); },
   regtoggle: () => { const open = !regSet().open; saveSet(s => { s.reg = { ...(s.reg || {}), open }; }); },
   regcopy: async b => { try { await navigator.clipboard.writeText(b.v); regErr = 'Link copied.'; } catch { regErr = b.v; } render(); },
@@ -1492,7 +1512,10 @@ const REG = {
 };
 // The app keeps the version it was given; a later change by the team shows here until the organiser puts it in the app.
 const regNew = r => r.status === 'approved' && !!regDoc(r) && Store.data.teams[regDoc(r)].rev !== r.rev;
-const regState = r => r.status === 'rejected' ? 'Not accepted' : r.status === 'approved' ? regNew(r) ? 'Changed, waiting for you' : regDoc(r) ? 'In the app' : 'Approved, not in the app yet' : 'Waiting for you';
+const regState = r => r.status === 'rejected' ? 'Not accepted' : r.status === 'approved' ? regNew(r) ? `Changed, waiting for ${isBoss() ? 'you' : 'Admin'}` : regDoc(r) ? 'In the app' : 'Approved, not in the app yet' : `Waiting for ${isBoss() ? 'you' : 'Admin'}`;
+const regLeft = r => Math.max(0, T.S.maxPlayers - r.players.length), places = n => `${n} empty place${n === 1 ? '' : 's'}`;
+const regFull = r => r.status === 'rejected' ? '' : regLeft(r) ? `<span class="rgl">Not complete · ${places(regLeft(r))}</span>` : '<span class="rgl ok">Complete</span>';
+const REGNUMS = [1, 4, 5, 7, 8, 9, 10, 11];   // the same numbers as in src/register.html
 function pReg() {
   const say = regErr ? `<p class="lock" role="status" style="overflow-wrap:anywhere">${esc(regErr)}</p>` : '';
   if (!regs) return say || '<div class="empty">Loading…</div>';
@@ -1500,15 +1523,16 @@ function pReg() {
   if (r) return `<div class="row"><button class="btn o" data-act="regopen" data-id="">All teams</button><span class="sp"></span><span class="chip">${regState(r)}</span></div>${say}
     <section class="panel"><div class="row">${regPics?.logo ? `<img src="${esc(regPics.logo)}" alt="" style="width:70px;height:70px;object-fit:contain">` : ''}<div class="sp"><h2><bdi>${esc(r.name)}</bdi></h2><p class="mute sm"><bdi>${esc(r.branch)}</bdi> branch · Captain: <bdi>${esc(r.captain)}</bdi> · <span class="num">${esc(r.phone)}</span></p></div></div>
       <div class="pads"><a class="btn o" style="text-decoration:none;color:inherit" target="_blank" rel="noopener" href="https://wa.me/2${esc(r.phone)}">WhatsApp captain</a><button class="btn o" data-act="regcopy" data-v="${esc(regUrl() + '#t=' + r.code)}">Copy the players’ link</button></div>${r.token ? `<button class="btn o w" data-act="regcopy" data-v="${esc(regUrl() + '#c=' + r.token)}">Copy the captain’s link (for the captain only)</button>` : ''}</section>
-    <h2>Players (${r.players.length} of ${T.S.maxPlayers})</h2>${r.players.length ? `<div class="rgs">${r.players.map(p => `<div class="rg">${regPics?.photos[p.id] ? `<img src="${esc(regPics.photos[p.id])}" alt="Photo of ${esc(p.name)}">` : '<span class="noimg"></span>'}<div class="sp"><b><span class="num" style="color:var(--sun)">${p.n}</span> <bdi>${esc(p.name)}</bdi></b><div class="mute sm">${[p.cap && 'Captain', p.gk && 'Goalkeeper', 'Size ' + (p.size || 'not given'), p.phone && `<span class="num">${esc(p.phone)}</span>`].filter(Boolean).join(' · ')}</div>${r.status !== 'rejected' ? `<button class="btn o" data-act="regkick" data-id="${r.id}" data-p="${p.id}" ${dis}>${armed === 'regkick' + p.id ? 'Press again to remove' : 'Remove'}</button>` : ''}</div></div>`).join('')}</div>` : '<div class="empty">No players yet.</div>'}
-    ${r.status === 'rejected' ? `<button class="btn w" data-act="regstate" data-id="${r.id}" data-v="new" ${dis}>Bring the team back</button><button class="btn r w" data-act="regdel" data-id="${r.id}" ${dis}>${armed === 'regdel' ? 'Press again: this deletes its names and photos for good' : 'Delete the team'}</button>`
+    ${r.status === 'rejected' ? '' : `<section class="panel"><div class="row"><div class="sp">${regFull(r)}${regLeft(r) ? `<p class="mute sm">Free numbers: <span class="num">${REGNUMS.filter(n => !r.players.some(p => p.n === n)).join(' · ')}</span></p>` : ''}</div></div>${r.token && regLinks ? `<button class="btn y w" data-act="regedit" data-v="${esc(r.token)}">Edit the team and players</button>` : ''}${r.players.length ? `<button class="btn o w" data-act="regapp" ${regPics ? '' : 'disabled'}>See the photos as in the app</button>` : ''}</section>`}
+    <h2>Players (${r.players.length} of ${T.S.maxPlayers})</h2>${r.players.length ? `<div class="rgs">${r.players.map(p => `<div class="rg">${regPics?.photos[p.id] ? `<img src="${esc(regPics.photos[p.id])}" alt="Photo of ${esc(p.name)}">` : '<span class="noimg"></span>'}<div class="sp"><b><span class="num" style="color:var(--sun)">${p.n}</span> <bdi>${esc(p.name)}</bdi></b><div class="mute sm">${[p.cap && 'Captain', p.gk && 'Goalkeeper', 'Size ' + (p.size || 'not given'), p.phone && `<span class="num">${esc(p.phone)}</span>`].filter(Boolean).join(' · ')}</div>${isBoss() && r.status !== 'rejected' ? `<button class="btn o" data-act="regkick" data-id="${r.id}" data-p="${p.id}" ${dis}>${armed === 'regkick' + p.id ? 'Press again to remove' : 'Remove'}</button>` : ''}</div></div>`).join('')}</div>` : '<div class="empty">No players yet.</div>'}
+    ${!isBoss() ? '<p class="mute sm">Admin approves the team and puts it in the app.</p>' : r.status === 'rejected' ? `<button class="btn w" data-act="regstate" data-id="${r.id}" data-v="new" ${dis}>Bring the team back</button><button class="btn r w" data-act="regdel" data-id="${r.id}" ${dis}>${armed === 'regdel' ? 'Press again: this deletes its names and photos for good' : 'Delete the team'}</button>`
       : `${regNew(r) ? '<p class="mute sm">The team changed something after your approval. The app still shows the earlier version.</p>' : ''}${r.status === 'new' || !regDoc(r) || regNew(r) ? `<button class="btn y w tall" data-act="regok" data-id="${r.id}" ${dis || (r.players.length ? '' : 'disabled')}>${regBusy === 'ok' ? 'Working…' : regNew(r) ? 'Update the team in the app' : r.status === 'approved' ? 'Put it in the app' : 'Approve the team'}</button>` : ''}
       ${r.status === 'new' && !regDoc(r) ? `<button class="btn o w" data-act="regstate" data-id="${r.id}" data-v="rejected" ${dis}>${armed === 'regno' ? 'Press again to refuse the team' : 'Do not accept'}</button>` : ''}`}`;
   const live = regs.filter(x => x.status !== 'rejected'), out = regs.filter(x => x.status === 'rejected'), open = !!regSet().open;
-  const card = (x, i) => `<button class="row pr rgt" data-act="regopen" data-id="${x.id}"><span class="pos">${i + 1}</span><div class="sp"><b><bdi>${esc(x.name)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · ${x.players.length} of ${T.S.maxPlayers} players${i >= 24 ? ' · Waiting list' : ''}</div></div><span class="mute sm">${regState(x)}</span></button>`;
-  return `${say}<section class="panel"><div class="row"><h2 class="sp">Registration is ${open ? 'open' : 'closed'}</h2><button class="btn ${open ? 'o' : 'y'}" data-act="regtoggle">${open ? 'Close it' : 'Open it'}</button></div><label class="f" for="regend">Last day (optional)<input id="regend" type="date" data-regend value="${esc(regSet().until || '')}"></label><p class="mute sm">Closing stops new links only. A link already sent works for its team until the first match night begins.</p></section>
-    <section class="panel"><h2>Link for branch admins</h2><p class="mute sm">Send it to the branch admins only. With it they add teams, change anything inside a team of any branch, and see the players’ mobiles. If it reaches someone else, make a new one: the old one stops at once, and links already sent to captains keep working.</p><button class="btn y w" data-act="regcopy" data-v="${esc(regUrl() + '#a=' + regLinks?.admin)}" ${regLinks ? '' : 'disabled'}>Copy the admins’ link</button><button class="btn o w" data-act="regnew" ${dis}>${armed === 'regnew' ? 'Press again: the old link stops working' : 'Make a new link'}</button></section>
-    <h2>Teams (${live.length} of 24)</h2>${live.some(x => x.players.length) ? `<section class="panel"><h3>Shirt sizes</h3><p>${['S', 'M', 'L', 'XL', '2XL', '3XL'].map(z => `${z} <b class="num">${live.reduce((n, x) => n + x.players.filter(p => p.size === z).length, 0)}</b>`).join(' · ')}</p><button class="btn o w" data-act="reglist">Download all players (Excel)</button></section>` : ''}${live.length ? `<div class="rank">${live.map(card).join('')}</div>` : '<div class="empty">No team has registered yet.</div>'}${regLinks?.waiting.length ? `<h2>Captains who have not made a team yet (${regLinks.waiting.length})</h2><div class="rank">${regLinks.waiting.map(x => `<div class="row pr"><div class="sp"><b><bdi>${esc(x.captain)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · <span class="num">${esc(x.phone)}</span></div></div><button class="btn o" data-act="regun" data-id="${x.id}" ${dis}>${armed === 'regun' + x.id ? 'Press again' : 'Cancel link'}</button></div>`).join('')}</div>` : ''}${out.length ? `<h2>Not accepted</h2><div class="rank">${out.map(card).join('')}</div>` : ''}`;
+  const card = (x, i) => `<button class="row pr rgt" data-act="regopen" data-id="${x.id}"><span class="pos">${i + 1}</span><div class="sp"><b><bdi>${esc(x.name)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · ${x.players.length} of ${T.S.maxPlayers} players${i >= 24 ? ' · Waiting list' : ''}</div>${regFull(x)}</div><span class="mute sm">${regState(x)}</span></button>`;
+  return `${say}${!isBoss() ? `<p class="mute">Registration is ${open ? 'open' : 'closed'}. Press a team to see its details and edit it.</p>` : `<section class="panel"><div class="row"><h2 class="sp">Registration is ${open ? 'open' : 'closed'}</h2><button class="btn ${open ? 'o' : 'y'}" data-act="regtoggle">${open ? 'Close it' : 'Open it'}</button></div><label class="f" for="regend">Last day (optional)<input id="regend" type="date" data-regend value="${esc(regSet().until || '')}"></label><p class="mute sm">Closing stops new links only. A link already sent works for its team until the first match night begins.</p></section>
+    <section class="panel"><h2>Link for branch admins</h2><p class="mute sm">Send it to the branch admins only. With it they add teams, change anything inside a team of any branch, and see the players’ mobiles. If it reaches someone else, make a new one: the old one stops at once, and links already sent to captains keep working.</p><button class="btn y w" data-act="regcopy" data-v="${esc(regUrl() + '#a=' + regLinks?.admin)}" ${regLinks ? '' : 'disabled'}>Copy the admins’ link</button><button class="btn o w" data-act="regnew" ${dis}>${armed === 'regnew' ? 'Press again: the old link stops working' : 'Make a new link'}</button></section>`}
+    <h2>Teams (${live.length} of 24)</h2><div class="dts">${[[live.filter(x => !regLeft(x)).length, 'Complete teams'], [live.filter(regLeft).length, 'Not complete'], [Math.max(0, 24 - live.length), 'Empty team places'], [live.reduce((n, x) => n + regLeft(x), 0), 'Empty player places']].map(([n, l]) => `<div class="dt"><b class="num">${n}</b><span>${l}</span></div>`).join('')}</div>${live.some(x => x.players.length) ? `<section class="panel"><h3>Shirt sizes</h3><p>${['S', 'M', 'L', 'XL', '2XL', '3XL'].map(z => `${z} <b class="num">${live.reduce((n, x) => n + x.players.filter(p => p.size === z).length, 0)}</b>`).join(' · ')}</p><button class="btn o w" data-act="reglist">Download all players (Excel)</button></section>` : ''}${live.length ? `<div class="rank">${live.map(card).join('')}</div>` : '<div class="empty">No team has registered yet.</div>'}${regLinks?.waiting.length ? `<h2>Captains who have not made a team yet (${regLinks.waiting.length})</h2><div class="rank">${regLinks.waiting.map(x => `<div class="row pr"><div class="sp"><b><bdi>${esc(x.captain)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · <span class="num">${esc(x.phone)}</span></div></div>${isBoss() ? `<button class="btn o" data-act="regun" data-id="${x.id}" ${dis}>${armed === 'regun' + x.id ? 'Press again' : 'Cancel link'}</button>` : ''}</div>`).join('')}</div>` : ''}${out.length ? `<h2>Not accepted</h2><div class="rank">${out.map(card).join('')}</div>` : ''}`;
 }
 
 const $ = s => document.querySelector(s);
@@ -1669,13 +1693,15 @@ function pTeams() {
 }
 /* ---------- sheets ---------- */
 const sheetTop = (t, x = '') => `<div class="row">${x}<h2 class="sp">${t}</h2><button class="x" data-act="close" aria-label="Close">✕</button></div>`;
+const plCard = (p, t, on, goals) => `${face(p, t, 84)}<i>${star(on, 22)}</i><span>${esc(p.name)}${p.cap ? ' (C)' : ''}</span><span class="mute sm">No. ${esc(p.n)}${p.gk ? ' · GK' : ''}${goals ? ` · ${ic('g', 12)} ${goals}` : ''}</span>`;
 const SHEETS = {
+  regapp: () => sheetRegApp(),
   signin: a => sheetSignin(a), settings: () => sheetSettings(), closed: () => sheetTop('Voting is closed') + '<p>This match has kicked off. Your vote was not sent.</p>',
   team(id) {
     const t = Store.data.teams[id];
     if (!t) return sheetTop('Team not found');
     const s = slotOfTeam(id), ms = T.matches.filter(m => s && (m.hs === s || m.as === s)), tt = { id, ...t }, g = Object.fromEntries(tally().g);
-    const squad = (t.players || []).filter(p => p.name).map(p => `<button class="pl" data-act="fav" data-k="p" data-id="${p.id}" aria-pressed="${isFav('p', p.id)}">${face(p, tt, 84)}<i>${star(isFav('p', p.id), 22)}</i><span>${esc(p.name)}${p.cap ? ' (C)' : ''}</span><span class="mute sm">No. ${esc(p.n)}${p.gk ? ' · GK' : ''}${g[p.id] ? ` · ${ic('g', 12)} ${g[p.id]}` : ''}</span></button>`).join('');
+    const squad = (t.players || []).filter(p => p.name).map(p => `<button class="pl" data-act="fav" data-k="p" data-id="${p.id}" aria-pressed="${isFav('p', p.id)}">${plCard(p, tt, isFav('p', p.id), g[p.id])}</button>`).join('');
     return sheetTop(esc(t.name), crest(tt, 64)) + `<button class="btn w star ${isFav('t', id) ? '' : 'y'}" data-act="fav" data-k="t" data-id="${id}" aria-pressed="${isFav('t', id)}">${star(isFav('t', id), 20)}${isFav('t', id) ? 'Favourite team' : 'Add to favourites'}</button>` + (s ? `<p class="mute">Group ${s[0]}</p>` : '') + (squad ? '<p class="mute sm">Press a player to add them to your favourites.</p>' : '') + `<div class="squad">${squad || '<p class="mute">Players are not registered yet.</p>'}</div>`
       + (ms.length ? `<h3>Team matches</h3><div class="grid">${ms.map(m => fixture(m)).join('')}</div>` : '');
   },
@@ -1768,7 +1794,7 @@ function pReferee() {
   if (!refId) {
     const n = night ?? curNight(), ms = T.matches.filter(m => m.night === n).sort(byOrder);
     const part = (h, st) => { const l = st === 'live' ? T.matches.filter(m => m.state === 'live').sort(byOrder) : ms.filter(m => m.state === st); return l.length ? `<h2>${h}</h2>${[1, 2].map(c => st === 'next' && l.find(m => m.court === c && onCourt(m))).filter(Boolean).map(m => `<p class="lock">Court ${m.court} is busy. Its next match opens when ${esc(sideName(onCourt(m), 0))} v ${esc(sideName(onCourt(m), 1))} ends.</p>`).join('')}${l.map(m => fixture(m, 'refopen', !sideTeam(m, 0) || !sideTeam(m, 1) || (st === 'next' && !!onCourt(m)))).join('')}` : ''; };
-    return `<div class="ref"><div class="row"><img src="${MARK}" alt="FootFit" style="height:44px"><div class="sp"><h2>${refTitle()}</h2><span class="mute sm">Signed in as ${esc(refUser)}</span></div><button class="btn o" data-act="logout">Sign out</button></div>${refTabs()}${refTab === 'dash' && hasDash() ? pDash() + '</div>' : refTab === 'reg' && isBoss() ? pReg() + '</div>' : `${nightTabs(n)}${part('Playing now', 'live')}${part('To play', 'next')}${part('Finished', 'done')}</div>`}`;
+    return `<div class="ref"><div class="row"><img src="${MARK}" alt="FootFit" style="height:44px"><div class="sp"><h2>${refTitle()}</h2><span class="mute sm">Signed in as ${esc(refUser)}</span></div><button class="btn o" data-act="logout">Sign out</button></div>${refTabs()}${refTab === 'dash' && hasDash() ? pDash() + '</div>' : refTab === 'reg' && hasDash() ? pReg() + '</div>' : `${nightTabs(n)}${part('Playing now', 'live')}${part('To play', 'next')}${part('Finished', 'done')}</div>`}`;
   }
   const m = T.byId[refId], d = m.d;
   const head = `<div class="row"><button class="btn o" data-act="refback">Matches</button><span class="sp mute sm">${esc(matchName(m))} · Court ${m.court}</span>${d ? saveNote() : ''}</div>`;
