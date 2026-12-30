@@ -340,7 +340,8 @@ html[lang=ar] .ar :is(h2,.btn,input,p,label){font-family:var(--body)}
 
 /* registration, the organiser's side */
 .rgs{display:grid;gap:10px} .rg{display:flex;gap:14px;align-items:center;border:1px solid var(--line);border-radius:14px;padding:10px} .rg img,.rg .noimg{width:96px;height:96px;border-radius:12px;object-fit:cover;flex:none;background:#1a1a1a} .rg .btn{min-height:44px;margin-top:8px} .rgt{width:100%;text-align:start}
-.rgl{display:inline-block;font-weight:700;font-size:14px;color:var(--sun);margin-top:4px} .rgl.ok{color:var(--green)}
+.rgb{display:flex;flex-wrap:wrap;gap:0 8px} .rg .rgb .btn{padding-inline:10px} .rgb+.mute{margin-top:4px} .btn.paid{border:2px solid var(--green);color:var(--green);background:transparent}
+.rgl{margin-inline-end:12px;display:inline-block;font-weight:700;font-size:14px;color:var(--sun);margin-top:4px} .rgl.ok{color:var(--green)}
 #regedit{position:fixed;inset:0;z-index:90;background:#000;display:flex;flex-direction:column} #regedit>.row{padding:calc(10px + env(safe-area-inset-top)) 16px 10px;border-bottom:1px solid var(--line)} #regedit iframe{flex:1;border:0;width:100%}
 
 </style>
@@ -1434,8 +1435,8 @@ async function newPass() {
   catch (e) { say(e.code === 'unavailable' ? 'No connection. Try again.' : `Not changed: ${e.message}`); }
 }
 
-/* Registration, in the staff app. All staff see every team, what is missing in it, and edit it; only the organiser opens or closes
-   registration, approves or refuses a team and puts it into the app.
+/* Registration, in the staff app. All staff see every team, what is missing in it, edit it, take a team or a player out and write who paid;
+   only the organiser opens or closes registration, approves a team, puts it into the app, brings it back or deletes it for good.
    Teams and players write themselves in on the public page (src/register.html); the rules are in server/008-register.sql. */
 let regs = null, regErr = '', regAt = 0, regId = null, regPics = null, regBusy = '', regLinks = null;
 const regSet = () => T.S.reg || {}, regUrl = () => SB.reg || '';
@@ -1444,6 +1445,21 @@ async function loadReg() {
   regAt = Date.now();
   try { [regs, regLinks] = await Promise.all([Cloud.reg('list'), Cloud.reg('links')]); } catch (e) { regErr = e.code === 'unavailable' ? 'No connection. This list may be old.' : 'The list did not open. Sign in again.'; }
   later();
+  if (isBoss()) sweep();
+}
+// Pictures of teams and players taken out of the app: only the organiser's sign-in can delete them from the public store.
+let sweeping = false;
+async function sweep() {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    for (const r of regs || []) if (r.files?.length) {
+      for (const f of r.files) await Cloud.unload(f).catch(e => { if (e.code !== 'invalid_argument') throw e; });   // refused = already gone
+      await Cloud.reg('swept', { p_team: r.id, p_files: r.files });
+      r.files = [];
+    }
+  } catch {}   // tried again the next time the list loads
+  sweeping = false;
 }
 setInterval(() => { if (refTab === 'reg' && !refId && hasDash() && refUser && !document.hidden && !regBusy && Date.now() - regAt > 15000) loadReg(); }, 1000);
 async function regOpen(id) {
@@ -1453,7 +1469,7 @@ async function regOpen(id) {
 async function regDo(what, f) {
   if (regBusy) return;
   regBusy = what; regErr = ''; render();
-  try { await f(); } catch (e) { regErr = e.show || (e.code === 'unavailable' ? 'No connection. Try again.' : e.message === 'name used' ? 'Another team now has this name or mobile.' : 'Not saved. Try again.'); }
+  try { await f(); } catch (e) { regErr = e.show || (e.code === 'unavailable' ? 'No connection. Try again.' : e.message === 'name used' ? 'Another team now has this name or mobile.' : e.message === 'played' ? 'This team has started a match, so it can’t be removed: the results would change. Give its other matches as walkovers.' : 'Not saved. Try again.'); }
   regBusy = ''; await loadReg(); render();
 }
 /* Approving locks the team first, then copies it into the app: photos to the public store, then the team itself. A step that
@@ -1500,21 +1516,25 @@ const REG = {
   regtoggle: () => { const open = !regSet().open; saveSet(s => { s.reg = { ...(s.reg || {}), open }; }); },
   regcopy: async b => { try { await navigator.clipboard.writeText(b.v); regErr = 'Link copied.'; } catch { regErr = b.v; } render(); },
   reglist: () => {
-    const rows = [['Team', 'Branch', 'Player', 'Mobile', 'Number', 'Size', 'Captain'], ...regs.filter(r => r.status !== 'rejected').flatMap(r => r.players.map(p => [r.name, r.branch, p.name, p.phone || '', p.n, p.size || '', p.cap ? 'Yes' : '']))];
+    const rows = [['Team', 'Branch', 'Player', 'Mobile', 'Number', 'Size', 'Captain', 'Paid'], ...regs.filter(r => r.status !== 'rejected').flatMap(r => r.players.map(p => [r.name, r.branch, p.name, p.phone || '', p.n, p.size || '', p.cap ? 'Yes' : '', p.paid ? 'Yes' : 'No']))];
     const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + rows.map(r => r.map(c => /^01\d{9}$/.test(c) ? `="${c}"` : /^[=+@-]/.test(c) ? "'" + c : c).map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n')], { type: 'text/csv' })); a.download = 'footfit-players.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   },
   regnew: () => { if (arm('regnew')) regDo('new', async () => { regLinks = await Cloud.reg('links', { p_new: true }); }); },
   regun: b => { if (arm('regun' + b.id)) regDo('un', () => Cloud.reg('uninvite', { p_id: b.id })); },
   regok: b => regDo('ok', () => regApprove(regs.find(r => r.id === b.id))),
-  regstate: b => { if (b.v !== 'rejected' || arm('regno')) regDo('state', () => Cloud.reg('set', { p_team: b.id, p_status: b.v })); },
+  regstate: b => { if (b.v !== 'rejected' || arm('regno')) regDo('state', async () => { await Cloud.reg('set', { p_team: b.id, p_status: b.v }); await Store.refresh(); }); },
+  // Writing "paid" takes one press; taking it back takes two.
+  regpay: b => { if (b.v || arm('regpay' + (b.p || ''))) regDo('pay', () => Cloud.reg('pay', { p_team: b.id, p_paid: !!b.v, p_player: b.p || null })); },
   regdel: b => { if (arm('regdel')) regDo('del', async () => { await Cloud.reg('remove', { p_team: b.id }); regId = null; }); },
-  regkick: b => { if (arm('regkick' + b.p)) regDo('kick', () => Cloud.reg('remove', { p_team: b.id, p_player: b.p })); },
+  regkick: b => { if (arm('regkick' + b.p)) regDo('kick', async () => { await Cloud.reg('remove', { p_team: b.id, p_player: b.p }); await Store.refresh(); }); },
 };
 // The app keeps the version it was given; a later change by the team shows here until the organiser puts it in the app.
 const regNew = r => r.status === 'approved' && !!regDoc(r) && Store.data.teams[regDoc(r)].rev !== r.rev;
-const regState = r => r.status === 'rejected' ? 'Not accepted' : r.status === 'approved' ? regNew(r) ? `Changed, waiting for ${isBoss() ? 'you' : 'Admin'}` : regDoc(r) ? 'In the app' : 'Approved, not in the app yet' : `Waiting for ${isBoss() ? 'you' : 'Admin'}`;
+const regState = r => r.status === 'rejected' ? 'Removed' : r.status === 'approved' ? regNew(r) ? `Changed, waiting for ${isBoss() ? 'you' : 'Admin'}` : regDoc(r) ? 'In the app' : 'Approved, not in the app yet' : `Waiting for ${isBoss() ? 'you' : 'Admin'}`;
 const regLeft = r => Math.max(0, T.S.maxPlayers - r.players.length), places = n => `${n} empty place${n === 1 ? '' : 's'}`;
 const regFull = r => r.status === 'rejected' ? '' : regLeft(r) ? `<span class="rgl">Not complete · ${places(regLeft(r))}</span>` : '<span class="rgl ok">Complete</span>';
+const regPaid = r => r.players.filter(p => p.paid).length;
+const regMoney = r => r.status === 'rejected' || !r.players.length ? '' : `<span class="rgl ${regPaid(r) === r.players.length ? 'ok' : ''}">${regPaid(r) === r.players.length ? 'All paid' : `Paid ${regPaid(r)} of ${r.players.length}`}</span>`;
 const REGNUMS = [1, 4, 5, 7, 8, 9, 10, 11];   // the same numbers as in src/register.html
 function pReg() {
   const say = regErr ? `<p class="lock" role="status" style="overflow-wrap:anywhere">${esc(regErr)}</p>` : '';
@@ -1523,16 +1543,16 @@ function pReg() {
   if (r) return `<div class="row"><button class="btn o" data-act="regopen" data-id="">All teams</button><span class="sp"></span><span class="chip">${regState(r)}</span></div>${say}
     <section class="panel"><div class="row">${regPics?.logo ? `<img src="${esc(regPics.logo)}" alt="" style="width:70px;height:70px;object-fit:contain">` : ''}<div class="sp"><h2><bdi>${esc(r.name)}</bdi></h2><p class="mute sm"><bdi>${esc(r.branch)}</bdi> branch · Captain: <bdi>${esc(r.captain)}</bdi> · <span class="num">${esc(r.phone)}</span></p></div></div>
       <div class="pads"><a class="btn o" style="text-decoration:none;color:inherit" target="_blank" rel="noopener" href="https://wa.me/2${esc(r.phone)}">WhatsApp captain</a><button class="btn o" data-act="regcopy" data-v="${esc(regUrl() + '#t=' + r.code)}">Copy the players’ link</button></div>${r.token ? `<button class="btn o w" data-act="regcopy" data-v="${esc(regUrl() + '#c=' + r.token)}">Copy the captain’s link (for the captain only)</button>` : ''}</section>
-    ${r.status === 'rejected' ? '' : `<section class="panel"><div class="row"><div class="sp">${regFull(r)}${regLeft(r) ? `<p class="mute sm">Free numbers: <span class="num">${REGNUMS.filter(n => !r.players.some(p => p.n === n)).join(' · ')}</span></p>` : ''}</div></div>${r.token && regLinks ? `<button class="btn y w" data-act="regedit" data-v="${esc(r.token)}">Edit the team and players</button>` : ''}${r.players.length ? `<button class="btn o w" data-act="regapp" ${regPics ? '' : 'disabled'}>See the photos as in the app</button>` : ''}</section>`}
-    <h2>Players (${r.players.length} of ${T.S.maxPlayers})</h2>${r.players.length ? `<div class="rgs">${r.players.map(p => `<div class="rg">${regPics?.photos[p.id] ? `<img src="${esc(regPics.photos[p.id])}" alt="Photo of ${esc(p.name)}">` : '<span class="noimg"></span>'}<div class="sp"><b><span class="num" style="color:var(--sun)">${p.n}</span> <bdi>${esc(p.name)}</bdi></b><div class="mute sm">${[p.cap && 'Captain', p.gk && 'Goalkeeper', 'Size ' + (p.size || 'not given'), p.phone && `<span class="num">${esc(p.phone)}</span>`].filter(Boolean).join(' · ')}</div>${isBoss() && r.status !== 'rejected' ? `<button class="btn o" data-act="regkick" data-id="${r.id}" data-p="${p.id}" ${dis}>${armed === 'regkick' + p.id ? 'Press again to remove' : 'Remove'}</button>` : ''}</div></div>`).join('')}</div>` : '<div class="empty">No players yet.</div>'}
-    ${!isBoss() ? '<p class="mute sm">Admin approves the team and puts it in the app.</p>' : r.status === 'rejected' ? `<button class="btn w" data-act="regstate" data-id="${r.id}" data-v="new" ${dis}>Bring the team back</button><button class="btn r w" data-act="regdel" data-id="${r.id}" ${dis}>${armed === 'regdel' ? 'Press again: this deletes its names and photos for good' : 'Delete the team'}</button>`
-      : `${regNew(r) ? '<p class="mute sm">The team changed something after your approval. The app still shows the earlier version.</p>' : ''}${r.status === 'new' || !regDoc(r) || regNew(r) ? `<button class="btn y w tall" data-act="regok" data-id="${r.id}" ${dis || (r.players.length ? '' : 'disabled')}>${regBusy === 'ok' ? 'Working…' : regNew(r) ? 'Update the team in the app' : r.status === 'approved' ? 'Put it in the app' : 'Approve the team'}</button>` : ''}
-      ${r.status === 'new' && !regDoc(r) ? `<button class="btn o w" data-act="regstate" data-id="${r.id}" data-v="rejected" ${dis}>${armed === 'regno' ? 'Press again to refuse the team' : 'Do not accept'}</button>` : ''}`}`;
+    ${r.status === 'rejected' ? '' : `<section class="panel"><div class="row"><div class="sp">${regFull(r)}${regLeft(r) ? `<p class="mute sm">Free numbers: <span class="num">${REGNUMS.filter(n => !r.players.some(p => p.n === n)).join(' · ')}</span></p>` : ''}</div></div>${r.token && regLinks ? `<button class="btn y w" data-act="regedit" data-v="${esc(r.token)}">Edit the team and players</button>` : ''}${r.players.length ? `<button class="btn o w" data-act="regapp" ${regPics ? '' : 'disabled'}>See the photos as in the app</button>` : ''}</section>${r.players.length ? `<section class="panel"><div class="row"><h2 class="sp">Payment</h2>${regMoney(r)}</div>${regPaid(r) < r.players.length ? `<p class="mute sm">Not paid: <bdi>${r.players.filter(p => !p.paid).map(p => esc(p.name)).join(', ')}</bdi></p><button class="btn y w" data-act="regpay" data-id="${r.id}" data-v="1" ${dis}>The whole team paid</button>` : ''}</section>` : ''}`}
+    <h2>Players (${r.players.length} of ${T.S.maxPlayers})</h2>${r.players.length ? `<div class="rgs">${r.players.map(p => `<div class="rg">${regPics?.photos[p.id] ? `<img src="${esc(regPics.photos[p.id])}" alt="Photo of ${esc(p.name)}">` : '<span class="noimg"></span>'}<div class="sp"><b><span class="num" style="color:var(--sun)">${p.n}</span> <bdi>${esc(p.name)}</bdi></b><div class="mute sm">${[p.cap && 'Captain', p.gk && 'Goalkeeper', 'Size ' + (p.size || 'not given'), p.phone && `<span class="num">${esc(p.phone)}</span>`].filter(Boolean).join(' · ')}</div>${r.status !== 'rejected' ? `<div class="rgb"><button class="btn ${p.paid ? 'paid' : 'o'}" data-act="regpay" data-id="${r.id}" data-p="${p.id}" data-v="${p.paid ? '' : 1}" ${dis}>${!p.paid ? 'Mark as paid' : armed === 'regpay' + p.id ? 'Press again: not paid' : 'Paid ✓'}</button><button class="btn o" data-act="regkick" data-id="${r.id}" data-p="${p.id}" ${dis}>${armed === 'regkick' + p.id ? p.paid ? 'Paid. Press again to remove' : 'Press again to remove' : 'Remove'}</button></div>${p.paid && p.paid_by ? `<div class="mute sm">Marked by ${esc(p.paid_by)}, ${new Date(p.paid_at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}</div>` : ''}` : ''}</div></div>`).join('')}</div>` : '<div class="empty">No players yet.</div>'}
+    ${!isBoss() ? `<p class="mute sm">${r.status === 'rejected' ? 'Only Admin can bring this team back.' : 'Admin approves the team and puts it in the app.'}</p>` : r.status === 'rejected' ? `<button class="btn w" data-act="regstate" data-id="${r.id}" data-v="new" ${dis}>Bring the team back</button><button class="btn r w" data-act="regdel" data-id="${r.id}" ${dis}>${armed === 'regdel' ? 'Press again: this deletes its names and photos for good' : 'Delete the team'}</button>`
+      : `${regNew(r) ? '<p class="mute sm">The team changed something after your approval. The app still shows the earlier version.</p>' : ''}${r.status === 'new' || !regDoc(r) || regNew(r) ? `<button class="btn y w tall" data-act="regok" data-id="${r.id}" ${dis || (r.players.length ? '' : 'disabled')}>${regBusy === 'ok' ? 'Working…' : regNew(r) ? 'Update the team in the app' : r.status === 'approved' ? 'Put it in the app' : 'Approve the team'}</button>` : ''}`}
+    ${r.status === 'rejected' ? '' : `<button class="btn o w" data-act="regstate" data-id="${r.id}" data-v="rejected" ${dis}>${armed === 'regno' ? `Press again: the team leaves ${regDoc(r) ? 'the app' : 'the list'}` : 'Remove the team'}</button><p class="mute sm">A removed team is kept under Removed, and Admin can bring it back.</p>`}`;
   const live = regs.filter(x => x.status !== 'rejected'), out = regs.filter(x => x.status === 'rejected'), open = !!regSet().open;
-  const card = (x, i) => `<button class="row pr rgt" data-act="regopen" data-id="${x.id}"><span class="pos">${i + 1}</span><div class="sp"><b><bdi>${esc(x.name)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · ${x.players.length} of ${T.S.maxPlayers} players${i >= 24 ? ' · Waiting list' : ''}</div>${regFull(x)}</div><span class="mute sm">${regState(x)}</span></button>`;
+  const card = (x, i) => `<button class="row pr rgt" data-act="regopen" data-id="${x.id}"><span class="pos">${i + 1}</span><div class="sp"><b><bdi>${esc(x.name)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · ${x.players.length} of ${T.S.maxPlayers} players${i >= 24 ? ' · Waiting list' : ''}</div>${regFull(x)} ${regMoney(x)}</div><span class="mute sm">${regState(x)}</span></button>`;
   return `${say}${!isBoss() ? `<p class="mute">Registration is ${open ? 'open' : 'closed'}. Press a team to see its details and edit it.</p>` : `<section class="panel"><div class="row"><h2 class="sp">Registration is ${open ? 'open' : 'closed'}</h2><button class="btn ${open ? 'o' : 'y'}" data-act="regtoggle">${open ? 'Close it' : 'Open it'}</button></div><label class="f" for="regend">Last day (optional)<input id="regend" type="date" data-regend value="${esc(regSet().until || '')}"></label><p class="mute sm">Closing stops new links only. A link already sent works for its team until the first match night begins.</p></section>
     <section class="panel"><h2>Link for branch admins</h2><p class="mute sm">Send it to the branch admins only. With it they add teams, change anything inside a team of any branch, and see the players’ mobiles. If it reaches someone else, make a new one: the old one stops at once, and links already sent to captains keep working.</p><button class="btn y w" data-act="regcopy" data-v="${esc(regUrl() + '#a=' + regLinks?.admin)}" ${regLinks ? '' : 'disabled'}>Copy the admins’ link</button><button class="btn o w" data-act="regnew" ${dis}>${armed === 'regnew' ? 'Press again: the old link stops working' : 'Make a new link'}</button></section>`}
-    <h2>Teams (${live.length} of 24)</h2><div class="dts">${[[live.filter(x => !regLeft(x)).length, 'Complete teams'], [live.filter(regLeft).length, 'Not complete'], [Math.max(0, 24 - live.length), 'Empty team places'], [live.reduce((n, x) => n + regLeft(x), 0), 'Empty player places']].map(([n, l]) => `<div class="dt"><b class="num">${n}</b><span>${l}</span></div>`).join('')}</div>${live.some(x => x.players.length) ? `<section class="panel"><h3>Shirt sizes</h3><p>${['S', 'M', 'L', 'XL', '2XL', '3XL'].map(z => `${z} <b class="num">${live.reduce((n, x) => n + x.players.filter(p => p.size === z).length, 0)}</b>`).join(' · ')}</p><button class="btn o w" data-act="reglist">Download all players (Excel)</button></section>` : ''}${live.length ? `<div class="rank">${live.map(card).join('')}</div>` : '<div class="empty">No team has registered yet.</div>'}${regLinks?.waiting.length ? `<h2>Captains who have not made a team yet (${regLinks.waiting.length})</h2><div class="rank">${regLinks.waiting.map(x => `<div class="row pr"><div class="sp"><b><bdi>${esc(x.captain)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · <span class="num">${esc(x.phone)}</span></div></div>${isBoss() ? `<button class="btn o" data-act="regun" data-id="${x.id}" ${dis}>${armed === 'regun' + x.id ? 'Press again' : 'Cancel link'}</button>` : ''}</div>`).join('')}</div>` : ''}${out.length ? `<h2>Not accepted</h2><div class="rank">${out.map(card).join('')}</div>` : ''}`;
+    <h2>Teams (${live.length} of 24)</h2><div class="dts">${[[live.filter(x => !regLeft(x)).length, 'Complete teams'], [live.filter(regLeft).length, 'Not complete'], [Math.max(0, 24 - live.length), 'Empty team places'], [live.reduce((n, x) => n + regLeft(x), 0), 'Empty player places'], [live.reduce((n, x) => n + regPaid(x), 0), 'Players paid'], [live.reduce((n, x) => n + x.players.length - regPaid(x), 0), 'Players not paid']].map(([n, l]) => `<div class="dt"><b class="num">${n}</b><span>${l}</span></div>`).join('')}</div>${live.some(x => x.players.length) ? `<section class="panel"><h3>Shirt sizes</h3><p>${['S', 'M', 'L', 'XL', '2XL', '3XL'].map(z => `${z} <b class="num">${live.reduce((n, x) => n + x.players.filter(p => p.size === z).length, 0)}</b>`).join(' · ')}</p><button class="btn o w" data-act="reglist">Download all players (Excel)</button></section>` : ''}${live.length ? `<div class="rank">${live.map(card).join('')}</div>` : '<div class="empty">No team has registered yet.</div>'}${regLinks?.waiting.length ? `<h2>Captains who have not made a team yet (${regLinks.waiting.length})</h2><div class="rank">${regLinks.waiting.map(x => `<div class="row pr"><div class="sp"><b><bdi>${esc(x.captain)}</bdi></b><div class="mute sm"><bdi>${esc(x.branch)}</bdi> · <span class="num">${esc(x.phone)}</span></div></div>${isBoss() ? `<button class="btn o" data-act="regun" data-id="${x.id}" ${dis}>${armed === 'regun' + x.id ? 'Press again' : 'Cancel link'}</button>` : ''}</div>`).join('')}</div>` : ''}${out.length ? `<h2>Removed</h2><div class="rank">${out.map(card).join('')}</div>` : ''}`;
 }
 
 const $ = s => document.querySelector(s);
